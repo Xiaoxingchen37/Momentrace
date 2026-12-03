@@ -1,7 +1,7 @@
 {
   "name": "momentrace",
   "private": true,
-  "version": "0.2.10",
+  "version": "0.2.11",
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.mjs",

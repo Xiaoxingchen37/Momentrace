@@ -1,5 +1,7 @@
 # Momentrace（时迹）
 
+Current release: **v0.2.11**.
+
 Windows-only, local-first desktop app usage tracking. It records foreground **applications only** (never window titles, keystrokes, browser URLs, or cloud data).
 
 ## Prerequisites

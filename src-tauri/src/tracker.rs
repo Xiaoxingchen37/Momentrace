@@ -125,6 +125,25 @@ impl Tracker {
         Ok(())
     }
 
+    pub fn delete_app_history(&self, executable: &str) -> Result<usize, String> {
+        // Same lock order as tick/flush: no checkpoint can race the deletion or
+        // write a pre-deletion in-memory segment back into the database.
+        let mut session = self.session.lock();
+        let deleted = self.store.delete_app_history(executable)?;
+        if session
+            .app
+            .as_ref()
+            .is_some_and(|app| app.executable == executable)
+        {
+            session.app = None;
+            session.started_at = 0;
+            session.last_checkpoint_at = 0;
+            session.pending_end_at = None;
+            session.paused = session.manual_pause;
+        }
+        Ok(deleted)
+    }
+
     fn tick(&self) {
         let tick_at = Instant::now();
         let now = now_ms();
@@ -395,6 +414,93 @@ fn foreground_app() -> Option<(u32, String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app(executable: &str) -> AppInfo {
+        AppInfo {
+            executable: executable.into(),
+            display_name: executable.into(),
+            process_path: format!("C:\\{executable}"),
+            category: "其他".into(),
+            ignored: false,
+            continue_tracking_while_idle: false,
+        }
+    }
+
+    #[test]
+    fn delete_app_history_discards_target_pending_session_and_allows_new_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let tracker = Tracker::new(Arc::clone(&store));
+        let now = now_ms();
+        let app = test_app("test.exe");
+        let other = test_app("other.exe");
+        store.rule_for(&app.executable, &app.display_name, &app.process_path).unwrap();
+        store.append_session(&app, now - 20_000, now - 10_000).unwrap();
+        store.append_session(&other, now - 30_000, now - 20_000).unwrap();
+        {
+            let mut session = tracker.session.lock();
+            session.app = Some(app.clone());
+            session.started_at = now - 10_000;
+            session.pending_end_at = Some(now);
+        }
+        assert_eq!(tracker.delete_app_history("test.exe").unwrap(), 1);
+        tracker.flush();
+        assert!(tracker.session.lock().pending_end_at.is_none());
+        assert!(tracker.session.lock().app.is_none());
+        assert!(tracker.status().tracking);
+        assert_eq!(store.all_summary().unwrap().total_seconds, 10);
+        assert_eq!(store.rules().unwrap()[0].last_used_at, None);
+        // Deletion is not an ignore policy: future use can be tracked normally.
+        store.append_session(&app, now, now + 3_000).unwrap();
+        assert_eq!(store.all_summary().unwrap().total_seconds, 13);
+    }
+
+    #[test]
+    fn deleting_one_app_does_not_reset_another_apps_in_memory_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let tracker = Tracker::new(Arc::clone(&store));
+        let now = now_ms();
+        {
+            let mut session = tracker.session.lock();
+            session.app = Some(test_app("other.exe"));
+            session.started_at = now - 5_000;
+            session.pending_end_at = Some(now);
+        }
+        tracker.delete_app_history("test.exe").unwrap();
+        assert_eq!(tracker.session.lock().started_at, now - 5_000);
+        assert_eq!(tracker.session.lock().pending_end_at, Some(now));
+        tracker.flush();
+        assert_eq!(store.all_summary().unwrap().total_seconds, 5);
+    }
+
+    #[test]
+    fn failed_history_deletion_does_not_discard_pending_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let tracker = Tracker::new(Arc::clone(&store));
+        let now = now_ms();
+        let app = test_app("test.exe");
+        store.append_session(&app, now - 10_000, now - 5_000).unwrap();
+        let connection = rusqlite::Connection::open(directory.path().join("momentrace.sqlite3")).unwrap();
+        connection.execute_batch("CREATE TRIGGER block_delete BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
+        {
+            let mut session = tracker.session.lock();
+            session.app = Some(app);
+            session.started_at = now - 5_000;
+            session.pending_end_at = Some(now);
+            session.manual_pause = true;
+            session.paused = true;
+        }
+        assert!(tracker.delete_app_history("test.exe").is_err());
+        assert_eq!(tracker.session.lock().pending_end_at, Some(now));
+        connection.execute_batch("DROP TRIGGER block_delete;").unwrap();
+        tracker.delete_app_history("test.exe").unwrap();
+        assert!(!tracker.status().tracking);
+        assert!(tracker.status().paused);
+        tracker.flush();
+        assert_eq!(store.all_summary().unwrap().total_seconds, 0);
+    }
 
     #[test]
     fn per_app_idle_policy_controls_automatic_pause() {

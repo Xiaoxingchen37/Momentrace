@@ -156,6 +156,16 @@ fn clear_usage_data(state: State<AppState>) -> Result<(), String> {
     state.tracker.clear_usage()
 }
 #[tauri::command]
+async fn delete_app_history(
+    executable: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let deleted = state.tracker.delete_app_history(&executable)?;
+    let _ = app.emit("tracker-status", state.tracker.status());
+    Ok(deleted)
+}
+#[tauri::command]
 fn get_today() -> String {
     today()
 }
@@ -558,6 +568,7 @@ pub fn run() {
             update_settings,
             set_tracking_paused,
             clear_usage_data,
+            delete_app_history,
             get_today,
             get_app_icon,
             set_widget_visible,

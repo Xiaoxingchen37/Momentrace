@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import momentraceLogo from "./assets/momentrace-logo.png";
 import { getIconBackground } from "./icon-background";
+import { filterAppRules, formatLastUsed, type AppLibraryFilter } from "./app-library";
 import {
   ArrowUpRight,
   CalendarRange,
@@ -14,10 +15,12 @@ import {
   LayoutGrid,
   Monitor,
   Plus,
+  Search,
   Settings2,
   Sparkles,
   Tags,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   Area,
@@ -84,6 +87,8 @@ type Rule = {
   categoryId?: number | null;
   ignored: boolean;
   continueTrackingWhileIdle: boolean;
+  lastUsedAt: number | null;
+  totalSeconds: number;
 };
 /** "system" is the shipped original design (Windows interface face for both
  * text and headings); "custom" is any face installed on this machine. */
@@ -344,6 +349,7 @@ function Dashboard() {
   const [bounds, setBounds] = useState<Bounds>();
   const loadId = useRef(0);
   const statusRevision = useRef(0);
+  const historyMutation = useRef(false);
   const view = useRef({ page, date, rangeStart, rangeEnd });
   useEffect(() => {
     view.current = { page, date, rangeStart, rangeEnd };
@@ -377,6 +383,7 @@ function Dashboard() {
     return () => window.clearInterval(timer);
   }, []);
   const load = async () => {
+    if (historyMutation.current) return;
     const requestId = ++loadId.current;
     const revisionAtFetch = statusRevision.current;
     try {
@@ -393,7 +400,7 @@ function Dashboard() {
             lastDate: recorded.lastDate > today ? recorded.lastDate : today,
           }
         : undefined;
-      if (limits) setBounds(limits);
+      setBounds(limits);
       const selectedDate = clampToBounds(date || today, limits);
       if (date !== selectedDate)
         setDate((current) => (current === date ? selectedDate : current));
@@ -432,9 +439,11 @@ function Dashboard() {
         commit(invokeSafe<Category[]>("get_categories"), (value) => {
           if (isCurrent()) setCategories(value);
         }),
-        commit(invokeSafe<Rule[]>("get_app_rules"), (value) => {
-          if (isCurrent()) setRules(value);
-        }),
+        ...(page === "categories"
+          ? [commit(invokeSafe<Rule[]>("get_app_rules"), (value) => {
+              if (isCurrent()) setRules(value);
+            })]
+          : []),
         commit(invokeSafe<Config>("get_settings"), (value) => {
           if (isCurrent()) setSettings(value);
         }),
@@ -487,6 +496,7 @@ function Dashboard() {
     }
   };
   const refresh = async () => {
+    if (historyMutation.current) return;
     const requestId = loadId.current;
     const revisionAtFetch = statusRevision.current;
     const {
@@ -500,6 +510,7 @@ function Dashboard() {
       let nextDay: Day | undefined;
       let nextRange: Range | undefined;
       let nextAll: All | undefined;
+      let nextRules: Rule[] | undefined;
       let rangeWindow: { start: string; end: string } | undefined;
       if (activePage === "today") {
         nextDay = await invokeSafe<Day>("get_day_summary", {
@@ -518,6 +529,8 @@ function Dashboard() {
         });
       } else if (activePage === "all") {
         nextAll = await invokeSafe<All>("get_all_summary");
+      } else if (activePage === "categories") {
+        nextRules = await invokeSafe<Rule[]>("get_app_rules");
       }
       if (requestId !== loadId.current) return;
       if (statusRevision.current === revisionAtFetch) setStatus(live);
@@ -536,6 +549,7 @@ function Dashboard() {
         });
       }
       if (nextAll) setAllSlot({ key: "all", data: nextAll });
+      if (nextRules) setRules(nextRules);
     } catch (error) {
       console.error("Unable to refresh dashboard data", error);
     }
@@ -631,6 +645,27 @@ function Dashboard() {
     } catch (error) {
       alert(String(error));
     } finally {
+      await load();
+    }
+  };
+  const deleteAppHistory = async (rule: Rule) => {
+    // Invalidate requests begun before the mutation, then discard every cached
+    // report so navigating away cannot briefly resurrect deleted usage.
+    historyMutation.current = true;
+    ++loadId.current;
+    try {
+      await invokeSafe("delete_app_history", { executable: rule.executable });
+      setDaySlot(undefined);
+      setRangeSlot(undefined);
+      setAllSlot(undefined);
+      setBounds(undefined);
+      setRules((current) => current.map((item) =>
+        item.executable === rule.executable
+          ? { ...item, lastUsedAt: null, totalSeconds: 0 }
+          : item,
+      ));
+    } finally {
+      historyMutation.current = false;
       await load();
     }
   };
@@ -806,7 +841,12 @@ function Dashboard() {
           />
         ) : null}
         {page === "categories" ? (
-          <Categories rules={rules} categories={categories} save={saveRule} />
+          <Categories
+            rules={rules}
+            categories={categories}
+            save={saveRule}
+            deleteHistory={deleteAppHistory}
+          />
         ) : null}
         {page === "settings" ? (
           <Settings
@@ -1177,13 +1217,28 @@ function Categories({
   rules,
   categories,
   save,
+  deleteHistory,
 }: {
   rules: Rule[];
   categories: Category[];
   save: (rule: Rule, patch: Partial<Rule>) => Promise<void>;
+  deleteHistory: (rule: Rule) => Promise<void>;
 }) {
   const [editing, setEditing] = useState<string>();
   const [name, setName] = useState("");
+  const [filter, setFilter] = useState<AppLibraryFilter>("recent");
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [deleteTarget, setDeleteTarget] = useState<Rule>();
+  const [notice, setNotice] = useState("");
+  const matchingRules = filterAppRules(rules, filter, query);
+  const perPage = 10;
+  const pageCount = Math.max(1, Math.ceil(matchingRules.length / perPage));
+  const safePage = Math.min(page, pageCount - 1);
+  const visibleRules = matchingRules.slice(safePage * perPage, (safePage + 1) * perPage);
+  useEffect(() => {
+    setPage((current) => Math.min(current, pageCount - 1));
+  }, [pageCount]);
   const startEditing = (rule: Rule) => {
     setEditing(rule.executable);
     setName(rule.displayName);
@@ -1196,21 +1251,70 @@ function Categories({
       await save(rule, { displayName: nextName });
   };
   return (
-    <article className="glass-card table-card">
+    <article className="glass-card table-card app-library">
       <div className="table-intro">
         <div>
           <span className="eyebrow">分类整理</span>
           <b>把每个应用放在合适的位置</b>
         </div>
-        <p>双击应用名称可自定义显示名；按可执行文件分类。</p>
+        <p>双击名称可重命名。筛选只改变显示，不会删除历史。</p>
       </div>
+      <div className="rule-toolbar">
+        <select
+          aria-label="应用筛选"
+          value={filter}
+          onChange={(event) => {
+            setFilter(event.target.value as AppLibraryFilter);
+            setQuery("");
+            setPage(0);
+          }}
+        >
+          <option value="recent">最近使用</option>
+          <option value="all">全部应用</option>
+          <option value="ignored">已忽略</option>
+          <option value="uncategorized">未分类</option>
+        </select>
+        <div className="rule-search">
+          <Search size={15} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索全部应用"
+            placeholder="搜索全部应用的名称或 exe"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setPage(0);
+            }}
+          />
+          {query && (
+            <button type="button" aria-label="清除搜索" onClick={() => { setQuery(""); setPage(0); }}>
+              <X size={14} />
+            </button>
+          )}
+        </div>
+        <span>{matchingRules.length} / {rules.length} 个应用</span>
+      </div>
+      <p className="rule-view-hint">
+        {query.trim()
+          ? "正在搜索全部应用，包括长期未用和已忽略的应用。"
+          : filter === "recent"
+            ? "近 90 天有使用记录的应用，不含已忽略；旧应用可在「全部应用」找到。"
+            : filter === "ignored"
+              ? "忽略会停止记录并从统计排除；保留的历史可恢复，也可单独删除。"
+              : filter === "uncategorized"
+                ? "尚未指定分类的应用（不含已忽略），包含暂无使用记录的应用。"
+                : "全部发现过的应用；删除历史后，名称、分类和记录设置仍然保留。"}
+      </p>
+      <p className="rule-notice" role="status">{notice}</p>
+      <div className="rule-table-scroll">
       <div className="rule-head">
         <span>应用</span>
         <span>归属分类</span>
         <span>空闲续记</span>
         <span>忽略</span>
+        <span>历史</span>
       </div>
-      {rules.map((rule) => (
+      {visibleRules.map((rule) => (
         <div className="rule-row" key={rule.executable}>
           <div className="rule-app">
             <AppIcon
@@ -1219,7 +1323,7 @@ function Categories({
               executable={rule.executable}
               size="normal"
             />
-            <div>
+            <div className="rule-app-copy">
               {editing === rule.executable ? (
                 <input
                   className="rule-name-input"
@@ -1249,11 +1353,18 @@ function Categories({
                   {rule.displayName}
                 </b>
               )}
-              <small>{rule.executable}</small>
+              <small title={rule.processPath}>{rule.executable}{rule.ignored ? " · 已忽略" : ""}</small>
+              <span className="rule-usage">
+                <span title={rule.lastUsedAt === null ? undefined : new Date(rule.lastUsedAt).toLocaleString()}>
+                  {rule.lastUsedAt === null ? "无使用记录" : `最近：${formatLastUsed(rule.lastUsedAt)}`}
+                </span>
+                <span>累计 {rule.totalSeconds < 60 ? `${rule.totalSeconds}秒` : formatDuration(rule.totalSeconds)}</span>
+              </span>
             </div>
           </div>
           <select
             className="rule-category-select"
+            aria-label={`${rule.displayName} 的分类`}
             value={rule.categoryId ?? ""}
             onChange={(event) =>
               save(rule, {
@@ -1283,7 +1394,7 @@ function Categories({
             />
             <span />
           </label>
-          <label className="switch">
+          <label className="switch" title="不再记录并从统计排除，已有历史仍保留">
             <input
               aria-label={`忽略 ${rule.displayName}`}
               type="checkbox"
@@ -1294,9 +1405,105 @@ function Categories({
             />
             <span />
           </label>
+          <button
+            type="button"
+            className="rule-delete"
+            aria-label={`删除 ${rule.displayName} 的历史记录`}
+            title="删除该应用的全部历史记录"
+            onClick={() => { setNotice(""); setDeleteTarget(rule); }}
+          >
+            <Trash2 size={15} />
+          </button>
         </div>
       ))}
+      </div>
+      {!matchingRules.length && (
+        <div className="empty-state rule-empty">
+          <Search size={22} aria-hidden="true" />
+          <b>{query.trim() ? "没有找到匹配的应用" : "当前筛选下没有应用"}</b>
+          <p>{query.trim() ? "试试应用名称或可执行文件名。" : "可以切换到全部应用；未显示的历史不会被删除。"}</p>
+          {(filter !== "all" || query) && (
+            <button type="button" onClick={() => { setFilter("all"); setQuery(""); setPage(0); }}>
+              查看全部应用
+            </button>
+          )}
+        </div>
+      )}
+      {pageCount > 1 && (
+        <div className="app-pagination rule-pagination">
+          <button type="button" aria-label="上一页应用" disabled={safePage === 0} onClick={() => setPage(safePage - 1)}>
+            <ChevronLeft size={15} />
+          </button>
+          <span>{safePage + 1} / {pageCount}</span>
+          <button type="button" aria-label="下一页应用" disabled={safePage + 1 >= pageCount} onClick={() => setPage(safePage + 1)}>
+            <ChevronRight size={15} />
+          </button>
+        </div>
+      )}
+      {deleteTarget && (
+        <DeleteAppHistoryDialog
+          rule={deleteTarget}
+          close={() => setDeleteTarget(undefined)}
+          remove={async () => {
+            await deleteHistory(deleteTarget);
+            setNotice(`已删除「${deleteTarget.displayName}」的历史记录，应用设置已保留。`);
+          }}
+        />
+      )}
     </article>
+  );
+}
+
+function DeleteAppHistoryDialog({ rule, close, remove }: {
+  rule: Rule;
+  close: () => void;
+  remove: () => Promise<void>;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const element = dialog.current!;
+    element.showModal();
+    cancel.current?.focus();
+    return () => element.close();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      className="history-delete-dialog"
+      aria-labelledby="delete-history-title"
+      aria-describedby="delete-history-description"
+      onCancel={(event) => { event.preventDefault(); if (!busy) close(); }}
+    >
+      <div className="delete-dialog-icon"><Trash2 size={23} aria-hidden="true" /></div>
+      <h2 id="delete-history-title">删除该应用的历史记录？</h2>
+      <div className="delete-dialog-app">
+        <AppIcon name={rule.displayName} path={rule.processPath} executable={rule.executable} />
+        <div><b>{rule.displayName}</b><small>{rule.executable}</small></div>
+      </div>
+      <div id="delete-history-description" className="delete-dialog-description">
+        <p>将永久删除这个应用的全部使用记录，无法撤销。其他应用不受影响。</p>
+        <p>名称、分类、忽略和空闲续记设置会保留。如果未忽略该应用，以后使用仍会产生新的记录。</p>
+      </div>
+      {error && <p className="delete-dialog-error" role="alert">删除失败：{error}</p>}
+      <div className="delete-dialog-actions">
+        <button ref={cancel} type="button" disabled={busy} onClick={close}>取消</button>
+        <button type="button" className="confirm-delete" disabled={busy} onClick={async () => {
+          if (busy) return;
+          setBusy(true);
+          setError("");
+          try {
+            await remove();
+            close();
+          } catch (error) {
+            setError(String(error));
+            setBusy(false);
+          }
+        }}>{busy ? "正在删除…" : "永久删除历史"}</button>
+      </div>
+    </dialog>
   );
 }
 /** Typography picker: the shipped original, plus every face installed on this

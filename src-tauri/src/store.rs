@@ -117,6 +117,10 @@ pub struct AppRule {
     pub ignored: bool,
     #[serde(default)]
     pub continue_tracking_while_idle: bool,
+    /// Includes retained history even for ignored applications, so the library
+    /// can explain what is stored independently of what reports count.
+    pub last_used_at: Option<i64>,
+    pub total_seconds: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,8 +482,19 @@ impl Store {
     }
 
     pub fn rules(&self) -> Result<Vec<AppRule>, String> {
-        let connection = self.connection.lock();
-        let mut statement = connection.prepare("SELECT executable, display_name, process_path, category_id, ignored, continue_tracking_while_idle FROM app_rules ORDER BY display_name COLLATE NOCASE").map_err(|err| err.to_string())?;
+        let connection = self.read_connection.lock();
+        let mut statement = connection.prepare(
+            "SELECT r.executable, r.display_name, r.process_path, r.category_id,
+                    r.ignored, r.continue_tracking_while_idle, usage.last_used_at,
+                    COALESCE(usage.total_ms / 1000, 0)
+             FROM app_rules r
+             LEFT JOIN (
+                 SELECT executable, MAX(ended_at) AS last_used_at,
+                        SUM(ended_at - started_at) AS total_ms
+                 FROM sessions WHERE ended_at > started_at GROUP BY executable
+             ) usage ON usage.executable = r.executable
+             ORDER BY r.display_name COLLATE NOCASE, r.executable COLLATE NOCASE"
+        ).map_err(|err| err.to_string())?;
         let rules = statement
             .query_map([], |row| {
                 Ok(AppRule {
@@ -489,6 +504,8 @@ impl Store {
                     category_id: row.get(3)?,
                     ignored: row.get::<_, i64>(4)? != 0,
                     continue_tracking_while_idle: row.get::<_, i64>(5)? != 0,
+                    last_used_at: row.get(6)?,
+                    total_seconds: row.get(7)?,
                 })
             })
             .map_err(|err| err.to_string())?
@@ -1036,6 +1053,18 @@ impl Store {
         })
     }
 
+    /// Only usage is removed. Keeping the rule preserves the user's name,
+    /// category and tracking preferences when this application is used again.
+    pub fn delete_app_history(&self, executable: &str) -> Result<usize, String> {
+        let connection = self.connection.lock();
+        connection
+            .execute_batch("PRAGMA secure_delete = ON;")
+            .map_err(|err| err.to_string())?;
+        connection
+            .execute("DELETE FROM sessions WHERE executable = ?1", params![executable])
+            .map_err(|err| err.to_string())
+    }
+
     pub fn clear(&self) -> Result<(), String> {
         let connection = self.connection.lock();
         // secure_delete zeroes freed pages so erased timestamps and paths are
@@ -1252,6 +1281,93 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn library_usage_includes_ignored_history_and_empty_rules() {
+        let (_directory, store) = test_store();
+        store.rule_for("test.exe", "Test", r"C:\test.exe").unwrap();
+        store.rule_for("empty.exe", "Empty", r"C:\empty.exe").unwrap();
+        insert_named_session(&store, "test.exe", "Old name", 1_000, 2_500);
+        insert_named_session(&store, "test.exe", "Test", 3_000, 4_500);
+        mark_ignored(&store, "test.exe", "Test");
+
+        let rules = store.rules().unwrap();
+        let recorded = rules.iter().find(|rule| rule.executable == "test.exe").unwrap();
+        assert!(recorded.ignored);
+        assert_eq!(recorded.last_used_at, Some(4_500));
+        assert_eq!(recorded.total_seconds, 3); // sum milliseconds before rounding
+        let empty = rules.iter().find(|rule| rule.executable == "empty.exe").unwrap();
+        assert_eq!(empty.last_used_at, None);
+        assert_eq!(empty.total_seconds, 0);
+        assert_eq!(store.all_summary().unwrap().total_seconds, 0);
+    }
+
+    #[test]
+    fn deleting_app_history_preserves_rules_and_other_apps_and_updates_reports() {
+        let (_directory, store) = test_store();
+        let start = local_ms(2026, 7, 13, 10, 0, 0);
+        store.rule_for("test.exe", "Test", r"C:\test.exe").unwrap();
+        store.rule_for("other.exe", "Other", r"C:\other.exe").unwrap();
+        let category = store.categories().unwrap()[0].id;
+        store.update_rule("test.exe", &AppRulePatch {
+            display_name: Some("My app".into()),
+            category_id: Some(category),
+            category_id_changed: true,
+            ignored: Some(false),
+            continue_tracking_while_idle: Some(true),
+        }).unwrap();
+        insert_named_session(&store, "test.exe", "Old name", start, start + 60_000);
+        insert_named_session(&store, "test.exe", "My app", start + 120_000, start + 180_000);
+        insert_named_session(&store, "other.exe", "Other", start + 60_000, start + 120_000);
+
+        assert_eq!(store.delete_app_history("test.exe").unwrap(), 2);
+        assert_eq!(store.delete_app_history("test.exe").unwrap(), 0);
+        // Exact executable matching and bound parameters, not LIKE/SQL text.
+        assert_eq!(store.delete_app_history("other.exe' OR 1=1 --").unwrap(), 0);
+        let saved = store.rules().unwrap().into_iter().find(|rule| rule.executable == "test.exe").unwrap();
+        assert_eq!(saved.display_name, "My app");
+        assert_eq!(saved.process_path, r"C:\test.exe");
+        assert_eq!(saved.category_id, Some(category));
+        assert!(saved.continue_tracking_while_idle);
+        assert!(!saved.ignored);
+        assert_eq!(saved.last_used_at, None);
+        assert_eq!(saved.total_seconds, 0);
+        let day = store.day_summary("2026-07-13").unwrap();
+        assert_eq!(day.total_seconds, 60);
+        assert_eq!(day.applications.len(), 1);
+        assert_eq!(day.applications[0].executable.as_deref(), Some("other.exe"));
+        assert_eq!(store.range_summary("2026-07-13", "2026-07-13").unwrap().total_seconds, 60);
+        assert_eq!(store.all_summary().unwrap().total_seconds, 60);
+        assert_eq!(store.recorded_bounds().unwrap().unwrap().first_date, "2026-07-13");
+        store.delete_app_history("other.exe").unwrap();
+        assert!(store.recorded_bounds().unwrap().is_none());
+    }
+
+    #[test]
+    fn deleting_ignored_history_keeps_the_ignore_policy() {
+        let (directory, store) = test_store();
+        insert_named_session(&store, "test.exe", "Test", 1_000, 5_000);
+        mark_ignored(&store, "test.exe", "Test");
+        assert_eq!(store.delete_app_history("test.exe").unwrap(), 1);
+        let saved = store.rules().unwrap().remove(0);
+        assert!(saved.ignored);
+        assert_eq!(saved.last_used_at, None);
+        assert_eq!(saved.total_seconds, 0);
+        assert!(store.rule_for("test.exe", "Test", r"C:\test.exe").unwrap().ignored);
+
+        drop(store);
+        let reopened = Store::open(directory.path()).unwrap();
+        let saved = reopened.rules().unwrap().remove(0);
+        assert!(saved.ignored);
+        assert_eq!(saved.last_used_at, None);
+        assert_eq!(saved.total_seconds, 0);
+        let count: i64 = reopened
+            .connection
+            .lock()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[test]
